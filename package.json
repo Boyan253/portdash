@@ -1,0 +1,34 @@
+{
+  "name": "portdash",
+  "version": "0.1.0",
+  "description": "Project-aware localhost dashboard — see what's running, which project owns it, and kill it with one key",
+  "main": "dist/index.js",
+  "bin": {
+    "portdash": "dist/index.js"
+  },
+  "files": ["dist/**/*", "README.md", "LICENSE"],
+  "scripts": {
+    "build": "tsc",
+    "prepublishOnly": "tsc",
+    "dev": "tsc && node dist/index.js",
+    "test": "tsc && node dist/index.js --once"
+  },
+  "keywords": [
+    "port", "dashboard", "localhost", "dev-tools", "cli", "tui",
+    "process", "docker", "microservices", "developer-tools"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Boyan253/portdash.git"
+  },
+  "homepage": "https://github.com/Boyan253/portdash",
+  "author": "Boyan253",
+  "license": "MIT",
+  "engines": { "node": ">=18.0.0" },
+  "dependencies": {
+    "typescript": "^5.8.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0"
+  }
+}
