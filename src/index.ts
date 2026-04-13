@@ -1,13 +1,23 @@
 #!/usr/bin/env node
 
-import { scanPorts, checkHealth, groupByProject, killProcess, type PortEntry, type ProjectGroup } from "./scanner";
-import { renderDashboard, renderOnce } from "./render";
+import { scanPorts, checkHealth, groupByProject, killProcess, setDebugMode, getDebugMessages, setHttpCheck, type PortEntry, type ProjectGroup } from "./scanner";
+import { renderDashboard, renderOnce, setNoColor } from "./render";
 import { execSync } from "child_process";
 
 const args = process.argv.slice(2);
 const isOnce = args.includes("--once") || args.includes("-1");
 const isHelp = args.includes("--help") || args.includes("-h");
 const isVersion = args.includes("--version") || args.includes("-v");
+const isDebug = args.includes("--debug");
+const isJson = args.includes("--json");
+const isHttp = args.includes("--http");
+
+// Detect NO_COLOR env var or non-TTY for disabling ANSI
+const noColor = !!process.env.NO_COLOR || !process.stdout.isTTY;
+
+if (isDebug) setDebugMode(true);
+if (isHttp) setHttpCheck(true);
+if (noColor || isJson) setNoColor(true);
 
 if (isHelp) {
   console.log(`portdash — Project-aware localhost dashboard
@@ -15,8 +25,14 @@ if (isHelp) {
 Usage:
   portdash           Interactive TUI dashboard (live refresh)
   portdash --once    Print once and exit (non-interactive)
+  portdash --json    Output as JSON and exit
+  portdash --debug   Show diagnostic info about scanner methods
+  portdash --http    Enable HTTP health checks (default: TCP only)
   portdash --help    Show this help
   portdash --version Show version
+
+Environment:
+  NO_COLOR           Disable ANSI colors when set
 
 Interactive keys:
   ↑/↓    Select service
@@ -38,7 +54,47 @@ async function runOnce() {
     e.health = await checkHealth(e);
   }));
   const groups = groupByProject(entries);
-  console.log(renderOnce(groups, entries));
+
+  if (isJson) {
+    // Machine-readable JSON output
+    const jsonOutput = {
+      groups: groups.map(g => ({
+        name: g.name,
+        type: g.type,
+        path: g.path,
+        healthySummary: g.healthySummary,
+        services: g.services.map(s => ({
+          port: s.port,
+          pid: s.pid,
+          protocol: s.protocol,
+          address: s.address,
+          processName: s.processName,
+          command: s.command,
+          cwd: s.cwd,
+          projectName: s.projectName,
+          projectType: s.projectType,
+          memoryMB: s.memoryMB,
+          health: s.health,
+        })),
+      })),
+    };
+    console.log(JSON.stringify(jsonOutput, null, 2));
+  } else {
+    console.log(renderOnce(groups, entries));
+    if (entries.length === 0) {
+      console.log("  No listening ports found. Use --debug for diagnostics.");
+    }
+  }
+
+  if (isDebug) {
+    const msgs = getDebugMessages();
+    console.log("\n  [debug] Diagnostics:");
+    if (msgs.length === 0) {
+      console.log("  [debug] No diagnostic messages recorded.");
+    } else {
+      for (const m of msgs) console.log(`  [debug] ${m}`);
+    }
+  }
 }
 
 async function runInteractive() {
@@ -47,6 +103,8 @@ async function runInteractive() {
   let selectedIdx = 0;
   let running = true;
   let statusMsg = "";
+  let refreshing = false;    // Issue 7: guard against overlapping refreshes
+  let statusTimer: ReturnType<typeof setTimeout> | null = null; // Issue 10: prevent timer stacking
 
   // Enable raw mode for keyboard input
   if (!process.stdin.isTTY) {
@@ -70,14 +128,20 @@ async function runInteractive() {
   };
 
   const refresh = async () => {
-    entries = await scanPorts();
-    // Check health in parallel
-    await Promise.all(entries.map(async (e) => {
-      e.health = await checkHealth(e);
-    }));
-    groups = groupByProject(entries);
-    if (selectedIdx >= entries.length) selectedIdx = Math.max(0, entries.length - 1);
-    render();
+    if (refreshing) return; // Issue 7: prevent overlapping refreshes
+    refreshing = true;
+    try {
+      entries = await scanPorts();
+      // Check health in parallel
+      await Promise.all(entries.map(async (e) => {
+        e.health = await checkHealth(e);
+      }));
+      groups = groupByProject(entries);
+      if (selectedIdx >= entries.length) selectedIdx = Math.max(0, entries.length - 1);
+      render();
+    } finally {
+      refreshing = false;
+    }
   };
 
   const render = () => {
@@ -86,7 +150,9 @@ async function runInteractive() {
     let output = renderDashboard(groups, selectedIdx, flat);
     if (statusMsg) {
       output += `\n  \x1b[33m${statusMsg}\x1b[0m\n`;
-      setTimeout(() => { statusMsg = ""; render(); }, 2000);
+      // Issue 10: clear previous timeout before setting a new one
+      if (statusTimer) clearTimeout(statusTimer);
+      statusTimer = setTimeout(() => { statusMsg = ""; statusTimer = null; render(); }, 2000);
     }
     process.stdout.write(output);
   };
@@ -118,7 +184,7 @@ async function runInteractive() {
       case "k": // Kill
         if (flat[selectedIdx]) {
           const entry = flat[selectedIdx];
-          const ok = killProcess(entry.pid);
+          const ok = await killProcess(entry.pid);
           statusMsg = ok
             ? `Killed ${entry.processName} (PID ${entry.pid}) on port ${entry.port}`
             : `Failed to kill PID ${entry.pid} (try with sudo)`;
@@ -163,7 +229,7 @@ async function runInteractive() {
   }, 5000);
 }
 
-if (isOnce) {
+if (isOnce || isJson) {
   runOnce().catch((err) => {
     console.error(`Error: ${err.message}`);
     process.exit(1);

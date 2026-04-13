@@ -27,6 +27,20 @@ export interface ProjectGroup {
 }
 
 const isWindows = process.platform === "win32";
+let debugMode = false;
+const debugMessages: string[] = [];
+
+export function setDebugMode(enabled: boolean): void {
+  debugMode = enabled;
+}
+
+export function getDebugMessages(): string[] {
+  return debugMessages;
+}
+
+function debugLog(msg: string): void {
+  debugMessages.push(msg);
+}
 
 export async function scanPorts(): Promise<PortEntry[]> {
   const raw = getRawPorts();
@@ -60,16 +74,32 @@ export async function scanPorts(): Promise<PortEntry[]> {
   return entries;
 }
 
+let httpCheckEnabled = false;
+
+export function setHttpCheck(enabled: boolean): void {
+  httpCheckEnabled = enabled;
+}
+
 export async function checkHealth(entry: PortEntry): Promise<"healthy" | "unhealthy" | "unknown"> {
-  // Try HTTP first
-  try {
-    const ok = await httpCheck(entry.port, entry.address);
-    return ok ? "healthy" : "unhealthy";
-  } catch {
-    // Fall back to TCP
+  if (httpCheckEnabled) {
+    // HTTP mode: try HTTP first, then fall back to TCP
+    try {
+      const ok = await httpCheck(entry.port, entry.address);
+      return ok ? "healthy" : "unhealthy";
+    } catch {
+      // Fall back to TCP
+      try {
+        const ok = await tcpCheck(entry.port, entry.address);
+        return ok ? "healthy" : "unhealthy";
+      } catch {
+        return "unknown";
+      }
+    }
+  } else {
+    // Default: TCP connect only (safe for all services)
     try {
       const ok = await tcpCheck(entry.port, entry.address);
-      return ok ? "healthy" : "unhealthy";
+      return ok ? "healthy" : "unknown"; // non-responding = neutral, not unhealthy
     } catch {
       return "unknown";
     }
@@ -123,28 +153,47 @@ function getWindowsPorts(): RawPort[] {
         }
       }
     }
+    if (debugMode) debugLog("Scanner: netstat succeeded, found " + ports.length + " ports");
     return ports;
-  } catch {
+  } catch (e: unknown) {
+    if (debugMode) debugLog("Scanner: netstat failed: " + (e instanceof Error ? e.message : String(e)));
     return [];
   }
 }
 
 function getUnixPorts(): RawPort[] {
+  // Try lsof first (macOS + Linux)
   try {
-    // Try lsof first (macOS + Linux)
-    const output = execSync("lsof -iTCP -sTCP:LISTEN -nP -F pcn 2>/dev/null || ss -tlnp 2>/dev/null", {
+    const output = execSync("lsof -iTCP -sTCP:LISTEN -nP -F pcn 2>/dev/null", {
       encoding: "utf-8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"],
     });
-
-    if (output.includes("p") && output.includes("n")) {
-      // lsof format
-      return parseLsof(output);
+    if (output.trim().length > 0) {
+      const result = parseLsof(output);
+      if (result.length > 0) {
+        if (debugMode) debugLog("Scanner: lsof succeeded, found " + result.length + " ports");
+        return result;
+      }
     }
-    // ss format
-    return parseSS(output);
   } catch {
-    return [];
+    if (debugMode) debugLog("Scanner: lsof failed or not available");
   }
+
+  // Fall back to ss (Linux without lsof)
+  try {
+    const output = execSync("ss -tlnp 2>/dev/null", {
+      encoding: "utf-8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"],
+    });
+    if (output.trim().length > 0) {
+      const result = parseSS(output);
+      if (debugMode) debugLog("Scanner: ss succeeded, found " + result.length + " ports");
+      return result;
+    }
+  } catch {
+    if (debugMode) debugLog("Scanner: ss failed or not available");
+  }
+
+  if (debugMode) debugLog("Scanner: no Unix port scanner succeeded");
+  return [];
 }
 
 function parseLsof(output: string): RawPort[] {
@@ -210,19 +259,27 @@ function getWindowsProcessInfo(pid: number, fallback: ProcessInfo): ProcessInfo 
         if (name === "Name" || !name) continue;
         const command = parts[1]?.trim() || "";
         const memBytes = parseInt(parts[3]?.trim() || "0", 10);
-        // Get cwd from process
+
+        // Derive CWD from the command line rather than executable path.
+        // (Get-Process).Path returns the exe location, not the working directory.
         let cwd = "";
-        try {
-          const cwdOutput = execSync(
-            `powershell -Command "(Get-Process -Id ${pid}).Path" 2>nul`,
-            { encoding: "utf-8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }
-          );
-          const exePath = cwdOutput.trim();
-          if (exePath) cwd = path.dirname(exePath);
-        } catch {}
+        cwd = cwdFromCommandLine(command);
+
+        // If command line didn't yield a cwd, get the exe path as a last resort
+        if (!cwd) {
+          try {
+            const exeOutput = execSync(
+              `powershell -Command "[System.Diagnostics.Process]::GetProcessById(${pid}).MainModule.FileName"`,
+              { encoding: "utf-8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }
+            );
+            const exePath = exeOutput.trim();
+            if (exePath) cwd = path.dirname(exePath);
+          } catch {}
+        }
+
         return {
           name: cleanProcessName(name),
-          command: command.slice(0, 100),
+          command: command.slice(0, 200),
           cwd,
           memoryMB: Math.round(memBytes / 1024 / 1024),
         };
@@ -240,6 +297,44 @@ function getWindowsProcessInfo(pid: number, fallback: ProcessInfo): ProcessInfo 
   } catch {}
 
   return fallback;
+}
+
+/**
+ * Attempt to extract a project working directory from a command line string.
+ * For node processes, look for paths to .js/.ts files and use their directory.
+ * For other processes, look for recognizable directory paths.
+ */
+function cwdFromCommandLine(cmdLine: string): string {
+  if (!cmdLine) return "";
+
+  // Match Windows absolute paths (e.g. C:\Users\...\server.js)
+  const winPathMatches = cmdLine.match(/([A-Za-z]:\\[^\s"]+\.(js|ts|py|go|rb))/g);
+  if (winPathMatches) {
+    for (const p of winPathMatches) {
+      const dir = path.dirname(p);
+      if (fs.existsSync(dir)) return dir;
+    }
+  }
+
+  // Match Unix-style paths that might appear in Git Bash / WSL
+  const unixPathMatches = cmdLine.match(/(\/[^\s"]+\.(js|ts|py|go|rb))/g);
+  if (unixPathMatches) {
+    for (const p of unixPathMatches) {
+      const dir = path.dirname(p);
+      if (fs.existsSync(dir)) return dir;
+    }
+  }
+
+  // Look for --config, --project, or similar flags pointing at a path
+  const flagMatch = cmdLine.match(/(?:--config|--project|--cwd)[=\s]+["']?([A-Za-z]:\\[^\s"']+|\/[^\s"']+)/);
+  if (flagMatch) {
+    const dir = fs.existsSync(flagMatch[1]) && fs.statSync(flagMatch[1]).isDirectory()
+      ? flagMatch[1]
+      : path.dirname(flagMatch[1]);
+    if (fs.existsSync(dir)) return dir;
+  }
+
+  return "";
 }
 
 function getUnixProcessInfo(pid: number, fallback: ProcessInfo): ProcessInfo {
@@ -340,7 +435,10 @@ export function groupByProject(entries: PortEntry[]): ProjectGroup[] {
   const groups = new Map<string, PortEntry[]>();
 
   for (const entry of entries) {
-    const key = entry.projectName || entry.cwd || `standalone:${entry.port}`;
+    // Key by projectName + cwd to avoid merging unrelated repos with same package name
+    const key = entry.projectName
+      ? `${entry.projectName}::${entry.cwd || ""}`
+      : entry.cwd || `standalone:${entry.port}`;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key)!.push(entry);
   }
@@ -361,14 +459,31 @@ export function groupByProject(entries: PortEntry[]): ProjectGroup[] {
   return result.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-export function killProcess(pid: number): boolean {
+export async function killProcess(pid: number): Promise<boolean> {
   try {
     if (isWindows) {
       execSync(`taskkill /PID ${pid} /F`, { stdio: ["ignore", "pipe", "ignore"], timeout: 3000 });
+      return true;
     } else {
       process.kill(pid, "SIGTERM");
+      // Wait 500ms and verify the process is actually gone
+      await new Promise(resolve => setTimeout(resolve, 500));
+      try {
+        // signal 0 tests existence without sending a signal
+        process.kill(pid, 0);
+        // Process still exists -- try SIGKILL
+        process.kill(pid, "SIGKILL");
+        await new Promise(resolve => setTimeout(resolve, 300));
+        try {
+          process.kill(pid, 0);
+          return false; // still alive
+        } catch {
+          return true; // gone after SIGKILL
+        }
+      } catch {
+        return true; // gone after SIGTERM
+      }
     }
-    return true;
   } catch {
     return false;
   }
